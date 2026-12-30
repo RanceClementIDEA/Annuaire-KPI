@@ -50,6 +50,13 @@ service cloud.firestore {
       return true;
     }
 
+    /* L'adresse a été confirmée par le lien reçu par e-mail. Exigé pour
+       DÉPOSER une demande seulement : les comptes déjà validés gardent leur
+       accès sans rien avoir à refaire. */
+    function adresseConfirmee() {
+      return request.auth.token.email_verified == true;
+    }
+
     // Les documents de l'annuaire : le principal, ses empreintes, l'horloge,
     // la copie d'essai et les documents du banc de test.
     function documentAnnuaire(doc) {
@@ -68,16 +75,17 @@ service cloud.firestore {
       allow get:    if connecte() && (request.auth.uid == uid || estAdmin());
       allow list:   if estAdmin();
 
-      // Déposer SA demande : sans rôle, avec une adresse de l'entreprise
+      // Déposer SA demande : sans rôle, avec SON adresse, confirmée par e-mail
       allow create: if connecte()
                     && request.auth.uid == uid
                     && domaineMaison()
+                    && adresseConfirmee()
                     && request.resource.data.keys().hasOnly(['role', 'nom', 'mail', 'demande'])
                     && request.resource.data.role == ''
                     && request.resource.data.nom is string
                     && request.resource.data.nom.size() >= 1
                     && request.resource.data.nom.size() <= 80
-                    && request.resource.data.mail is string
+                    && request.resource.data.mail == request.auth.token.email
                     && request.resource.data.mail.size() <= 120
                     && request.resource.data.demande is string
                     && request.resource.data.demande.size() <= 40;

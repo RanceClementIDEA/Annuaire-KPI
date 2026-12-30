@@ -79,7 +79,9 @@ activez le premier interrupteur → *Enregistrer*.
    La case **Mémoriser cet appareil** décide de la durée de la session :
    cochée, vous restez connecté après fermeture du navigateur ; décochée, la
    session se ferme avec l'onglet — à préférer sur un poste partagé.
-4. L'écran d'attente s'affiche : normal, personne ne peut encore valider.
+4. Un e-mail arrive à cette adresse : cliquez sur le lien qu'il contient, puis
+   revenez à l'annuaire. L'écran d'attente s'affiche : normal, personne ne peut
+   encore valider.
 5. Console Firebase → **Firestore Database** → collection **acces** → ouvrez le
    document qui porte votre identifiant → remplacez le champ `role` (vide) par
    **admin** → *Mettre à jour*.
@@ -101,7 +103,9 @@ Pour chaque personne :
 
 1. Elle ouvre l'annuaire, clique sur **Créer mon compte**, met son adresse
    professionnelle et le nom qu'elle utilisait (l'application le propose déjà
-   si elle s'est connectée sur cet appareil).
+   si elle s'est connectée sur cet appareil). Elle reçoit un e-mail, clique sur
+   le lien et revient : sa demande part alors toute seule. L'e-mail peut arriver
+   dans les courriers indésirables.
 2. Vous ouvrez **👥 Comptes et accès**. Sa demande apparaît en haut, encadrée
    en orange.
 3. Vérifiez le **nom dans l'annuaire** proposé, choisissez le rôle
@@ -124,8 +128,9 @@ Console Firebase → **Firestore Database** → **Règles** → remplacez tout p
 contenu du fichier **`firestore.rules`** → *Publier*.
 
 Aucune restriction d'adresse n'est imposée : n'importe qui peut créer un
-compte, mais un compte ne donne **aucun droit** tant que vous ne l'avez pas
-validé. Pour ne rouvrir la création qu'aux adresses de l'entreprise plus tard,
+compte, mais il doit d'abord **confirmer son adresse** par e-mail, et un compte
+ne donne **aucun droit** tant que vous ne l'avez pas validé. Les comptes déjà
+validés n'ont rien à refaire. Pour ne rouvrir la création qu'aux adresses de l'entreprise plus tard,
 `firestore.rules` indique les lignes à changer (fonction `domaineMaison`), et
 la liste `DOMAINES` au début de `js/acces.js`.
 

@@ -211,6 +211,70 @@ test("les règles ferment tout ce qui n'est pas l'annuaire", () => {
   assert.match(R, /affectedKeys\(\)\.hasOnly\(\['role', 'nom'\]\)/);
 });
 
+/* Les conditions du fichier livré, EXÉCUTÉES et non relues : leur langage est
+   assez proche de JavaScript pour être transposé mot à mot. La console Firebase
+   refuse de publier une faute de syntaxe ; ceci vérifie le sens. */
+function evaluerRegle(bloc, action, contexte) {
+  const R = reglesLivrees().replace(/\/\*[\s\S]*?\*\//g, "");
+  const js = x => x
+    .replace(/([\w.]+) is string/g, "(typeof $1 === 'string')")
+    .replace(/([\w.]+(?:\(\))?) in (\[[^\]]*\]|roles)/g, "$2.includes($1)")
+    .replace(/request\.resource\.data\.keys\(\)/g, "cles(request.resource.data)")
+    .replace(/request\.resource\.data\.diff\(resource\.data\)\.affectedKeys\(\)/g, "changees(resource.data, request.resource.data)")
+    .replace(/\.size\(\)/g, ".length").replace(/\.matches\(('[^']*')\)/g, ".match(new RegExp($1))")
+    .replace(/(exists|get)\((\/databases[^)]*\)[^)]*\)[^)]*)\)/g, "$1Fiche()");
+  const fonctions = [...R.matchAll(/function (\w+)\((\w*)\)\s*\{\s*return ([\s\S]*?);\s*\}/g)]
+    .map(m => `function ${m[1]}(${m[2]}) { return ${js(m[3])}; }`).join("\n");
+  const corps = R.slice(R.indexOf("match /" + bloc + "/{"));
+  const condition = corps.match(new RegExp("allow [^:;]*\\b" + action + "\\b[^:;]*:\\s*if ([\\s\\S]*?);"))[1];
+  const ctx = Object.assign({ request: { auth: null }, resource: { data: {} }, uid: "", doc: "", fiche: null }, contexte);
+  const ensemble = l => ({ hasOnly: permis => l.every(c => permis.includes(c)) });
+  try {
+    return !!new Function("request", "resource", "uid", "doc", "existsFiche", "getFiche", "cles", "changees",
+      fonctions + "\nreturn (" + js(condition) + ");")(ctx.request, ctx.resource, ctx.uid, ctx.doc,
+      () => !!ctx.fiche, () => ({ data: ctx.fiche }), o => ensemble(Object.keys(o)),
+      (av, ap) => ensemble([...new Set([...Object.keys(av), ...Object.keys(ap)])].filter(k => av[k] !== ap[k])));
+  } catch (e) {
+    if (e instanceof SyntaxError || e instanceof ReferenceError) throw e;   // transposition à revoir
+    return false;   // comme Firestore : une condition qui échoue refuse
+  }
+}
+
+test("règles : une demande n'est acceptée qu'avec SA propre adresse, confirmée", () => {
+  const demande = (jeton, donnees, uid) => evaluerRegle("acces", "create", {
+    uid: "moi", request: {
+      auth: jeton && { uid: uid || "moi", token: Object.assign({ email: "marie@x.fr", email_verified: true }, jeton) },
+      resource: { data: Object.assign({ role: "", nom: "Marie", mail: "marie@x.fr", demande: "2026-12-30" }, donnees) } } });
+  assert.strictEqual(demande({}), true, "le cas normal passe");
+  assert.strictEqual(demande({ email_verified: false }), false, "adresse non confirmée");
+  assert.strictEqual(demande({ email_verified: undefined }), false, "jeton sans indication");
+  assert.strictEqual(demande({}, { mail: "directeur@x.fr" }), false, "adresse d'un autre");
+  assert.strictEqual(demande({}, { role: "membre" }), false, "rôle auto-attribué");
+  assert.strictEqual(demande({}, { bonus: 1 }), false, "champ en trop");
+  assert.strictEqual(demande({}, {}, "un-autre"), false, "fiche d'un autre");
+  assert.strictEqual(demande(null), false, "sans compte");
+});
+
+test("règles : l'adresse confirmée n'est JAMAIS exigée des comptes déjà validés", () => {
+  const lire = (role, action) => evaluerRegle("kpi_sync", action, { doc: "idea-kpi-2026",
+    fiche: role === null ? null : { role },
+    request: { auth: { uid: "u", token: { email: "a@x.fr", email_verified: false } } } });
+  ["get", "update"].forEach(action => {
+    assert.strictEqual(lire("membre", action), true, "membre : " + action);
+    assert.strictEqual(lire("admin", action), true, "admin : " + action);
+    assert.strictEqual(lire("", action), false, "en attente : " + action);
+    assert.strictEqual(lire("bloque", action), false, "accès retiré : " + action);
+    assert.strictEqual(lire(null, action), false, "sans fiche : " + action);
+    assert.strictEqual(evaluerRegle("kpi_sync", action, { doc: "idea-kpi-2026" }), false, "visiteur : " + action);
+  });
+  const maFiche = (avant, apres) => evaluerRegle("acces", "update", { uid: "u", fiche: { role: avant.role },
+    resource: { data: avant }, request: { auth: { uid: "u", token: {} }, resource: { data: apres } } });
+  const f = { role: "membre", nom: "anne", mail: "a@x.fr", demande: "d" };
+  assert.strictEqual(maFiche(f, Object.assign({}, f, { nom: "Anne L." })), true, "renommer reste possible");
+  assert.strictEqual(maFiche(f, Object.assign({}, f, { role: "admin" })), false, "pas de promotion");
+  assert.strictEqual(maFiche(f, Object.assign({}, f, { mail: "autre@x.fr" })), false, "adresse figée");
+});
+
 test("les documents de l'annuaire reconnus par les règles sont exactement ceux qu'il utilise", () => {
   const R = reglesLivrees();
   assert.ok(R.length > 200, "firestore.rules introuvable ou vide");
@@ -280,23 +344,84 @@ test("« créer mon compte » reprend le nom que cet appareil utilisait", async 
   assert.strictEqual(A.el("blocNomCompte").style.display, "none");
 });
 
-test("créer son compte dépose une demande sans rôle, puis fait patienter", async () => {
+test("créer son compte : l'adresse se confirme d'abord, la demande part ensuite toute seule", async () => {
   await appareilComptes();
   A.run("basculerCreation(true)");
   A.saisir("compteNom", "marie").saisir("compteMail", "Marie.Durand@groupe-idea.com").saisir("compteMdp", "unbonmotdepasse");
-  const ok = await A.run("validerPorte()");
-  assert.strictEqual(ok, true);
+  assert.strictEqual(await A.run("validerPorte()"), true);
   const uid = A.run("authCompte.currentUser.uid");
+  assert.ok(visible("porteConfirmation") && !visible("porteAttente"));
+  assert.match(A.texte("porteConfirmationTexte"), /marie\.durand@groupe-idea\.com/);
+  assert.deepStrictEqual(A.mailsConfirmation(), ["marie.durand@groupe-idea.com"], "un seul e-mail");
+  assert.strictEqual(A.fiche(uid), null, "rien n'est demandé tant que l'adresse n'est pas prouvée");
+  assert.strictEqual(A.el("compteMdp").value, "", "le mot de passe ne reste pas dans la page");
+
+  assert.strictEqual(await A.run("verifierConfirmation()"), false);
+  assert.match(A.texte("porteMessage"), /pas encore confirmée/);
+  assert.strictEqual(A.fiche(uid), null);
+
+  A.adresseConfirmee("marie.durand@groupe-idea.com");
+  assert.strictEqual(await A.run("verifierConfirmation()"), true);
   const fiche = A.fiche(uid);
   assert.strictEqual(fiche.role, "", "une demande n'est jamais un droit");
-  assert.strictEqual(fiche.nom, "marie");
+  assert.strictEqual(fiche.nom, "marie", "le nom donné à la création est repris");
   assert.strictEqual(fiche.mail, "marie.durand@groupe-idea.com");
   assert.ok(fiche.demande);
-  assert.ok(visible("porteAttente"));
+  assert.strictEqual(A.run("globalThis.__comptes['marie.durand@groupe-idea.com'].jetonConfirme"), true,
+    "le jeton est renouvelé avant l'écriture, sinon les règles refuseraient");
+  assert.ok(visible("porteAttente") && !visible("porteConfirmation"));
   assert.match(A.texte("porteAttenteTexte"), /« marie »/);
   assert.strictEqual(A.run("appShell.style.display"), "none", "l'annuaire reste fermé");
-  assert.strictEqual(A.el("compteMdp").value, "", "le mot de passe ne reste pas dans la page");
   assert.strictEqual(A.ecoutesActives(), 0);
+});
+
+test("confirmation : le retour sur l'onglet enchaîne sans reproche, et le lien se renvoie", async () => {
+  await appareilComptes();
+  A.run("basculerCreation(true)");
+  A.saisir("compteNom", "Marie").saisir("compteMail", "marie.durand@groupe-idea.com").saisir("compteMdp", "unbonmotdepasse");
+  await A.run("creationCompte()");
+  A.run('messagePorte("")');
+  assert.strictEqual(await A.run("verifierConfirmation(true)"), false);
+  assert.strictEqual(A.texte("porteMessage"), "", "revenir trop tôt n'affiche aucune erreur");
+  assert.strictEqual(await A.run("envoyerConfirmation()"), true);
+  assert.strictEqual(A.mailsConfirmation().length, 2);
+  assert.match(A.texte("porteMessage"), /E-mail envoyé/);
+  A.run('globalThis.__erreurAuth = Object.assign(new Error("x"), { code: "auth/too-many-requests" })');
+  assert.strictEqual(await A.run("envoyerConfirmation()"), false);
+  assert.match(A.texte("porteMessage"), /Trop de tentatives/);
+  A.run("globalThis.__erreurAuth = null");
+  A.adresseConfirmee("marie.durand@groupe-idea.com");
+  // Le clic et le retour sur l'onglet tombent ensemble : une seule demande
+  const deux = await Promise.all([A.run("verifierConfirmation(true)"), A.run("verifierConfirmation()")]);
+  assert.deepStrictEqual(deux.filter(Boolean).length, 1);
+  assert.ok(visible("porteAttente"));
+});
+
+test("confirmation : lien ouvert ailleurs, puis reconnexion — le nom choisi est déjà rempli", async () => {
+  await appareilComptes();
+  A.run("basculerCreation(true)");
+  A.saisir("compteNom", "Marie").saisir("compteMail", "marie.durand@groupe-idea.com").saisir("compteMdp", "unbonmotdepasse");
+  await A.run("creationCompte()");
+  await A.run("fermerSessionCompte()");
+  A.adresseConfirmee("marie.durand@groupe-idea.com");
+  A.saisir("demandeNom", "").saisir("compteMail", "marie.durand@groupe-idea.com").saisir("compteMdp", "unbonmotdepasse");
+  await A.run("connexionCompte()");
+  assert.ok(visible("porteDemande"));
+  assert.strictEqual(A.el("demandeNom").value, "Marie");
+  assert.strictEqual(await A.run("envoyerDemande()"), true);
+  assert.ok(visible("porteAttente"));
+});
+
+test("confirmation : personne de déjà inscrit n'est mis à la porte", async () => {
+  // Les comptes d'avant n'ont jamais confirmé leur adresse
+  for (const [role, attendu] of [["membre", "ouvert"], ["admin", "ouvert"], ["", "attente"], ["bloque", "bloque"]]) {
+    await appareilComptes();
+    A.compteExistant("anne.leroy@groupe-idea.com", "unbonmotdepasse", { role, nom: "anne", mail: "anne.leroy@groupe-idea.com" });
+    A.adresseConfirmee("anne.leroy@groupe-idea.com", false);
+    A.sessionOuverte("anne.leroy@groupe-idea.com");
+    assert.strictEqual(await A.run("demarrerSession()"), attendu, role || "en attente");
+    assert.deepStrictEqual(A.mailsConfirmation(), []);
+  }
 });
 
 test("un compte se crée depuis n'importe quelle adresse, et n'ouvre rien pour autant", async () => {
@@ -305,6 +430,8 @@ test("un compte se crée depuis n'importe quelle adresse, et n'ouvre rien pour a
   A.saisir("compteNom", "Prestataire").saisir("compteMail", "contact@prestataire.fr").saisir("compteMdp", "unbonmotdepasse");
   assert.strictEqual(await A.run("creationCompte()"), true);
   assert.deepStrictEqual(A.comptesCrees(), ["contact@prestataire.fr"]);
+  A.adresseConfirmee("contact@prestataire.fr");
+  await A.run("verifierConfirmation()");
   assert.ok(visible("porteAttente"), "la demande attend quand même une validation");
   assert.strictEqual(A.run("appShell.style.display"), "none");
   // Une adresse mal formée, elle, ne part jamais
@@ -331,12 +458,13 @@ test("un compte créé mais dont la demande échoue peut la renvoyer", async () 
          globalThis.__refFicheOrigine = origine;`);
   A.run("basculerCreation(true)");
   A.saisir("compteNom", "Marie").saisir("compteMail", "marie.durand@groupe-idea.com").saisir("compteMdp", "unbonmotdepasse");
-  assert.strictEqual(await A.run("creationCompte()"), false);
-  assert.ok(visible("porteDemande"));
-  assert.match(A.texte("porteMessage"), /n'a pas pu être enregistrée/);
-  assert.strictEqual(A.el("demandeNom").value, "Marie", "le nom saisi est conservé");
+  assert.strictEqual(await A.run("creationCompte()"), true);
+  A.adresseConfirmee("marie.durand@groupe-idea.com");
+  assert.strictEqual(await A.run("verifierConfirmation()"), false);
+  assert.ok(visible("porteConfirmation"), "on reste où l'on peut réessayer");
+  assert.match(A.texte("porteMessage"), /refusé/);
   A.run("refFiche = globalThis.__refFicheOrigine;");
-  assert.strictEqual(await A.run("envoyerDemande()"), true);
+  assert.strictEqual(await A.run("verifierConfirmation()"), true);
   assert.ok(visible("porteAttente"));
 });
 

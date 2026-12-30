@@ -1969,3 +1969,18 @@ test("sécurité : une action inconnue et piégée reste du texte dans l'histori
   const html = A.el("historyList").children.map(c => c.innerHTML).join("");
   assert.ok(!html.includes("<img") && html.includes("&lt;img"), html);
 });
+
+test("lisibilité : le badge d'un site reste lisible en blanc, quelle que soit sa couleur", () => {
+  A.reset({});
+  const contraste = hex => {
+    const [r, v, b] = [1, 3, 5].map(i => parseInt(hex.slice(i, i + 2), 16) / 255)
+      .map(x => (x <= 0.03928 ? x / 12.92 : ((x + 0.055) / 1.055) ** 2.4));
+    return 1.05 / (0.2126 * r + 0.7152 * v + 0.0722 * b + 0.05);
+  };
+  A.run("SITE_PALETTE").concat(["#ffffff", "#ffff00", "#00ff00"]).forEach(c => {
+    const f = A.run(`fondLisible(${JSON.stringify(c)})`);
+    assert.ok(/^#[0-9a-f]{6}$/i.test(f) && contraste(f) >= 4.5, c + " → " + f);
+  });
+  assert.equal(A.run('fondLisible("#123456")'), "#123456", "une couleur déjà lisible n'est pas touchée");
+  ["", "red", null].forEach(c => assert.equal(A.run(`fondLisible(${JSON.stringify(c)})`), c, "valeur inconnue laissée telle quelle"));
+});

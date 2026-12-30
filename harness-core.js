@@ -369,12 +369,24 @@
           globalThis.__ecoutesAuth = [];
           globalThis.__erreurAuth = null;     // panne à simuler (code Firebase)
           globalThis.__mailsReinit = [];
+          globalThis.__mailsConfirmation = [];
           globalThis.__compteurUid = 0;
           globalThis.__notifierAuth = function () {
             globalThis.__ecoutesAuth.slice().forEach(function (cb) { cb(globalThis.__sessionCompte); });
           };
           globalThis.__utilisateur = function (c) {
-            return { uid: c.uid, email: c.mail,
+            return { uid: c.uid, email: c.mail, displayName: c.nom || null,
+              emailVerified: !!c.confirmee,      // figé jusqu'à reload(), comme Firebase
+              async updateProfile(p) { c.nom = this.displayName = p.displayName; },
+              async sendEmailVerification() {
+                if (globalThis.__erreurAuth) throw globalThis.__erreurAuth;
+                globalThis.__mailsConfirmation.push(c.mail);
+              },
+              async reload() {
+                if (globalThis.__erreurAuth) throw globalThis.__erreurAuth;
+                this.emailVerified = !!c.confirmee;
+              },
+              async getIdToken(renouveler) { if (renouveler) c.jetonConfirme = !!c.confirmee; return "jeton"; },
               async updatePassword(n) {
                 if (globalThis.__erreurAuth) throw globalThis.__erreurAuth;
                 globalThis.__comptes[c.mail].mdp = n;
@@ -425,12 +437,18 @@
       compteExistant(mail, mdp, fiche) {
         return run(`(function () {
           const k = ${JSON.stringify(String(mail).trim().toLowerCase())};
-          const c = { uid: "uid-" + (++globalThis.__compteurUid), mail: k, mdp: ${JSON.stringify(mdp)} };
+          const c = { uid: "uid-" + (++globalThis.__compteurUid), mail: k, mdp: ${JSON.stringify(mdp)}, confirmee: true };
           globalThis.__comptes[k] = c;
           ${fiche ? `globalThis.__cloud["acces/" + c.uid] = ${JSON.stringify(fiche)};` : ""}
           return c.uid;
         })()`);
       },
+      /** La personne a cliqué sur le lien reçu par e-mail (ou pas encore : false). */
+      adresseConfirmee(mail, oui) {
+        run(`globalThis.__comptes[${JSON.stringify(String(mail).trim().toLowerCase())}].confirmee = ${oui !== false};`);
+        return this;
+      },
+      mailsConfirmation: () => run("globalThis.__mailsConfirmation.slice()"),
       /** Une session déjà ouverte dans ce navigateur (rechargement de page). */
       sessionOuverte(mail) {
         run(`globalThis.__sessionCompte = globalThis.__utilisateur(globalThis.__comptes[${JSON.stringify(String(mail).trim().toLowerCase())}]);`);

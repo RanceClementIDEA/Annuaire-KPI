@@ -412,6 +412,7 @@ let accesErreur = "";
 let modeCreation = false;       // l'écran d'entrée propose la création de compte
 let sessionSurveillee = false;
 let deconnexionVolontaire = false;
+let etatPorte = "";             // ce que montre l'écran d'entrée (voir afficherPorte)
 
 /** La connexion par compte est-elle active sur cette page ? */
 function modeComptes() {
@@ -430,6 +431,7 @@ function initAuthCompte() {
     fbDb  = firebase.firestore();
   }
   authCompte = firebase.auth();
+  authCompte.languageCode = "fr";   // les e-mails de Firebase arrivent en français
   return authCompte;
 }
 
@@ -451,14 +453,17 @@ function champ(id) {
 /* L'écran d'entrée, en mode comptes. Un seul bloc visible à la fois :
      "chargement"  la session revient (rechargement de page)
      "connexion"   se connecter, ou créer son compte
+     "confirmation" compte créé, l'adresse reste à confirmer par e-mail
      "attente"     compte créé, un administrateur doit le valider
      "demande"     compte sans demande (créé dans la console, ou dépôt échoué)
      "erreur"      fiche illisible (réseau, règles) */
 function afficherPorte(etat, message, fiche) {
+  etatPorte = etat;
   appShell.style.display = "none";
   loginScreen.style.display = "flex";
   const blocs = { connexionNom: false, porteChargement: etat === "chargement",
                   porteConnexion: etat === "connexion" || etat === "erreur",
+                  porteConfirmation: etat === "confirmation",
                   porteAttente: etat === "attente", porteDemande: etat === "demande",
                   porteBloque: etat === "bloque" };
   Object.keys(blocs).forEach(id => {
@@ -470,8 +475,15 @@ function afficherPorte(etat, message, fiche) {
     const memo = document.getElementById("compteMemoDevice");
     if (memo) memo.checked = localStorage.getItem(LS_MEMO_COMPTE) !== "0";
   }
-  // L'ancien nom de cet appareil aide l'administrateur à rattacher le compte
-  const ancien = localStorage.getItem("kpiUser") || "";
+  const personne = authCompte && authCompte.currentUser;
+  const texteConfirmation = document.getElementById("porteConfirmationTexte");
+  if (etat === "confirmation" && texteConfirmation) {
+    texteConfirmation.textContent = "Cliquez sur le lien reçu par e-mail" +
+      (personne && personne.email ? " à " + personne.email : "") + ", puis revenez ici.";
+  }
+  // Le nom donné à la création, sinon l'ancien nom de cet appareil : il aide
+  // l'administrateur à rattacher le compte
+  const ancien = (personne && personne.displayName) || localStorage.getItem("kpiUser") || "";
   const nomDemande = document.getElementById("demandeNom");
   if (etat === "demande" && nomDemande && !nomDemande.value) nomDemande.value = ancien;
   const texte = document.getElementById("porteAttenteTexte");
@@ -568,7 +580,10 @@ async function ouvrirPourCompte(u) {
   let fiche = null;
   try { fiche = await lireFiche(u.uid); }
   catch (e) { return afficherPorte("erreur", Acces.messageErreur(e && e.code)); }
-  const etat = Acces.etatAcces(fiche);
+  /* Seule une NOUVELLE demande exige une adresse confirmée. Les comptes qui ont
+     déjà une fiche (validés, en attente, retirés) ne sont pas concernés : leur
+     redemander quoi que ce soit mettrait l'équipe à la porte. */
+  const etat = !fiche && !u.emailVerified ? "confirmation" : Acces.etatAcces(fiche);
   if (etat !== "ouvert") {
     compte = { uid: u.uid, mail: u.email || "", role: "", nom: fiche ? fiche.nom : "" };
     majCompteUI();
@@ -576,6 +591,7 @@ async function ouvrirPourCompte(u) {
   }
   compte = { uid: u.uid, mail: u.email || fiche.mail, role: fiche.role, nom: fiche.nom };
   messagePorte("");
+  etatPorte = "";
   login(fiche.nom);            // le nom rattaché : les données de la personne reviennent
   majCompteUI();
   return "ouvert";
@@ -611,22 +627,56 @@ async function creationCompte() {
   try { u = (await authCompte.createUserWithEmailAndPassword(mail, mdp)).user; }
   catch (e) { messagePorte(Acces.messageErreur(e && e.code), "erreur"); return false; }
   viderMotDePasse();
-  try { await deposerDemande(u, nom); }
-  catch (e) {
-    compte = { uid: u.uid, mail: u.email || mail, role: "", nom: "" };
-    const n = document.getElementById("demandeNom");
-    if (n) n.value = nom;
-    afficherPorte("demande", "Votre compte est créé, mais la demande n'a pas pu être enregistrée : " +
-      Acces.messageErreur(e && e.code));
-    return false;
-  }
+  /* Le nom voyage avec le compte : le lien peut être ouvert sur un téléphone,
+     et la demande terminée sur un autre poste. */
+  try { await u.updateProfile({ displayName: nom }); } catch { /* il sera redemandé */ }
   basculerCreation(false);
-  await ouvrirPourCompte(u);
+  if ((await ouvrirPourCompte(u)) === "confirmation") await envoyerConfirmation();
   return true;
+}
+
+/** Envoie (ou renvoie) le lien qui prouve que l'adresse appartient à la personne. */
+async function envoyerConfirmation() {
+  const u = authCompte && authCompte.currentUser;
+  if (!u) { afficherPorte("connexion"); return false; }
+  try { await u.sendEmailVerification(); }
+  catch (e) { messagePorte(Acces.messageErreur(e && e.code), "erreur"); return false; }
+  messagePorte("E-mail envoyé. Regardez aussi dans les courriers indésirables.", "ok");
+  return true;
+}
+
+/**
+ * « C'est fait » : relit l'état du compte et, l'adresse confirmée, dépose la
+ * demande avec le nom donné à la création. `discret` : vérification faite au
+ * retour sur l'onglet, qui ne doit rien reprocher à personne.
+ */
+let confirmationEnCours = false;
+async function verifierConfirmation(discret) {
+  const u = authCompte && authCompte.currentUser;
+  if (!u) { if (!discret) afficherPorte("connexion"); return false; }
+  if (confirmationEnCours) return false;   // le clic et le retour sur l'onglet se suivent de près
+  confirmationEnCours = true;
+  try {
+    await u.reload();
+    if (!authCompte.currentUser.emailVerified) {
+      if (!discret) messagePorte("Adresse pas encore confirmée : cliquez d'abord sur le lien reçu par e-mail.", "erreur");
+      return false;
+    }
+    const nom = Acces.nettoyerNom(u.displayName);
+    const dejaLa = await lireFiche(u.uid);
+    if (!dejaLa && nom.length >= 2) await deposerDemande(u, nom);
+    return (await ouvrirPourCompte(authCompte.currentUser)) !== "confirmation";
+  } catch (e) {
+    if (!discret) messagePorte(Acces.messageErreur(e && e.code), "erreur");
+    return false;
+  } finally { confirmationEnCours = false; }
 }
 
 /** Dépose SA demande : une fiche sans rôle, que seul un administrateur complète. */
 async function deposerDemande(u, nom) {
+  /* Les règles lisent « adresse confirmée » dans le jeton de connexion, qui
+     vit une heure : sans le renouveler, elles verraient encore l'ancien état. */
+  if (typeof u.getIdToken === "function") await u.getIdToken(true);
   const fiche = {
     role: "",
     nom: Acces.nettoyerNom(nom),
@@ -1016,6 +1066,13 @@ document.getElementById("compteBasculeBtn")?.addEventListener("click", () => { m
 document.getElementById("compteOublieBtn")?.addEventListener("click", motDePasseOublie);
 document.getElementById("porteActualiserBtn")?.addEventListener("click", actualiserAcces);
 document.getElementById("porteDemandeBtn")?.addEventListener("click", envoyerDemande);
+document.getElementById("porteConfirmeBtn")?.addEventListener("click", () => verifierConfirmation());
+document.getElementById("porteRenvoyerBtn")?.addEventListener("click", envoyerConfirmation);
+document.getElementById("porteQuitterBtn4")?.addEventListener("click", fermerSessionCompte);
+// Retour sur l'onglet après avoir cliqué le lien : la suite s'enchaîne toute seule
+document.addEventListener("visibilitychange", () => {
+  if (etatPorte === "confirmation" && document.visibilityState === "visible" && authCompte) verifierConfirmation(true);
+});
 document.getElementById("porteQuitterBtn")?.addEventListener("click", fermerSessionCompte);
 document.getElementById("porteQuitterBtn2")?.addEventListener("click", fermerSessionCompte);
 document.getElementById("porteQuitterBtn3")?.addEventListener("click", fermerSessionCompte);
@@ -3145,6 +3202,22 @@ function derniereModifHtml(kpi) {
           </div>`;
 }
 
+/**
+ * La couleur d'un site, assombrie juste ce qu'il faut pour que son badge
+ * reste lisible en blanc : la couleur est choisie librement par l'équipe.
+ */
+function fondLisible(couleur) {
+  const m = /^#([0-9a-f]{6})$/i.exec(String(couleur || "").trim());
+  if (!m) return couleur;
+  let c = [0, 2, 4].map(i => parseInt(m[1].slice(i, i + 2), 16));
+  const contraste = () => {
+    const [r, v, b] = c.map(x => x / 255).map(x => (x <= 0.03928 ? x / 12.92 : ((x + 0.055) / 1.055) ** 2.4));
+    return 1.05 / (0.2126 * r + 0.7152 * v + 0.0722 * b + 0.05);
+  };
+  while (contraste() < 4.5) c = c.map(x => Math.floor(x * 0.96));
+  return "#" + c.map(x => x.toString(16).padStart(2, "0")).join("");
+}
+
 function cardBody(kpi, grouped, freqSelectorHtml = "", key = "") {
   const isFav  = isFavorite(kpi.id);
   const selId  = "sel_" + String(kpi.id == null ? "" : kpi.id).replace(/[^a-zA-Z0-9_]/g, "_");
@@ -3154,7 +3227,7 @@ function cardBody(kpi, grouped, freqSelectorHtml = "", key = "") {
   // Périmètres présents pour ce KPI, dans l'ordre de la config des sites
   const present = activeSites().filter(s => kpi[s.key]);
   const siteBadges = present.map(s =>
-    `<span class="site-badge" style="background:${esc(s.color || "#64748B")}"><span class="dot"></span>${esc(siteBadgeLabel(s))}</span>`
+    `<span class="site-badge" style="background:${esc(fondLisible(s.color || "#64748B"))}"><span class="dot"></span>${esc(siteBadgeLabel(s))}</span>`
   ).join("");
 
   // Options de rapport : value = clé du site, data-url = lien de CETTE temporalité
@@ -6370,7 +6443,7 @@ document.getElementById("deckHelpBtn")?.addEventListener("click", () => deckHelp
 /* La version du code, affichée sous le nom d'utilisateur. Elle suit celle du
    cache : c'est ce qui distingue « l'annuaire a un défaut » de « ce poste
    n'a pas encore la correction ». La question a coûté un aller-retour. */
-const VERSION_ANNUAIRE = "v24";
+const VERSION_ANNUAIRE = "v25";
 
 function afficherVersionAnnuaire() {
   const el = document.getElementById("appVersion");
