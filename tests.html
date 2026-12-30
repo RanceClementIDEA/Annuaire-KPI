@@ -4256,6 +4256,125 @@ test("zones : une clé réservée venue du dehors est écartée", () => {
   assert.deepEqual(sains.map(s => s.key), ["logistiport"]);
 });
 
+/* ═══ Ordre personnel des cartes ═══════════════════════════
+   Chacun range l'annuaire à sa façon ; l'ordre reste sur l'appareil. */
+
+const ordreAffiche = () => A.run("dernierRendu.map(g => g.key)");
+const quatreCartes = () => fiches(["A", "Mensuelle"], ["B", "Mensuelle"], ["C", "Mensuelle"], ["D", "Mensuelle"]);
+const poserAnnuaire = (f, extra) => { A.reset(Object.assign({ manualEntries: f }, extra)); A.run("ordrePerso = []; rebuildData(false);"); };
+
+test("ordre : sans rien déplacer, l'affichage d'avant est inchangé et rien n'est écrit", () => {
+  const f = quatreCartes();
+  poserAnnuaire(f, { favorites: [f[2].id] });
+  assert.deepEqual(ordreAffiche(), ["c", "a", "b", "d"], "favori en tête, puis l'ordre des données");
+  assert.ok(!Object.keys(A.stockage()).some(k => k.startsWith("kpiOrdre_")));
+});
+
+test("ordre : une carte se pose avant ou après une autre, et c'est enregistré", () => {
+  poserAnnuaire(quatreCartes());
+  assert.equal(A.run('deplacerCarte("d", "b", false)'), true);
+  assert.deepEqual(ordreAffiche(), ["a", "d", "b", "c"]);
+  A.run('deplacerCarte("a", "c", true)');
+  assert.deepEqual(ordreAffiche(), ["d", "b", "c", "a"]);
+  A.run("ordrePerso = []; loadOrdre(); filterData();");
+  assert.deepEqual(ordreAffiche(), ["d", "b", "c", "a"], "relu depuis la mémoire de l'appareil");
+});
+
+test("ordre : les choix du menu, y compris aux deux bouts", () => {
+  poserAnnuaire(quatreCartes());
+  A.run('envoyerCarte("c", "premier")'); assert.deepEqual(ordreAffiche(), ["c", "a", "b", "d"]);
+  A.run('envoyerCarte("c", "apres")');   assert.deepEqual(ordreAffiche(), ["a", "c", "b", "d"]);
+  A.run('envoyerCarte("d", "avant")');   assert.deepEqual(ordreAffiche(), ["a", "c", "d", "b"]);
+  A.run('envoyerCarte("a", "dernier")'); assert.deepEqual(ordreAffiche(), ["c", "d", "b", "a"]);
+  ["avant", "premier"].forEach(ou => assert.equal(A.run(`envoyerCarte("c", "${ou}")`), false));
+  ["apres", "dernier"].forEach(ou => assert.equal(A.run(`envoyerCarte("a", "${ou}")`), false));
+  assert.equal(A.run('envoyerCarte("inconnue", "premier")'), false);
+  assert.deepEqual(ordreAffiche(), ["c", "d", "b", "a"]);
+});
+
+test("ordre : un favori ajouté après coup ne bouscule pas le rangement choisi", () => {
+  const f = quatreCartes();
+  poserAnnuaire(f);
+  A.run('deplacerCarte("b", "a", false)');
+  A.run(`favorites = [${JSON.stringify(f[3].id)}]; filterData();`);
+  assert.deepEqual(ordreAffiche(), ["b", "a", "c", "d"]);
+});
+
+test("ordre : une carte renommée garde sa place", () => {
+  const f = quatreCartes();
+  poserAnnuaire(f);
+  A.run('deplacerCarte("d", "a", false)');
+  A.run(`manualEntries.find(k => k.id === ${JSON.stringify(f[3].id)}).title = "Nouveau nom"; rebuildData(false);`);
+  assert.deepEqual(ordreAffiche(), ["nouveau nom", "a", "b", "c"]);
+});
+
+test("ordre : une temporalité renommée seule se range à côté de sa carte d'origine", () => {
+  const f = fiches(["A", "Mensuelle"], ["A", "Hebdomadaire"], ["B", "Mensuelle"], ["C", "Mensuelle"]);
+  poserAnnuaire(f);
+  A.run('deplacerCarte("c", "a", false)');
+  A.run(`manualEntries.find(k => k.id === ${JSON.stringify(f[1].id)}).title = "A bis"; rebuildData(false);`);
+  assert.deepEqual(ordreAffiche(), ["c", "a", "a bis", "b"]);
+});
+
+test("ordre : une nouvelle carte va à la fin, une carte restaurée retrouve sa place", () => {
+  const f = quatreCartes();
+  poserAnnuaire(f);
+  A.run('deplacerCarte("d", "a", false)');
+  A.run(`globalThis.__ote = manualEntries.splice(3, 1)[0]; rebuildData(false);`);
+  assert.deepEqual(ordreAffiche(), ["a", "b", "c"]);
+  A.run('deplacerCarte("c", "a", false)');   // un déplacement entre-temps n'oublie pas l'absente
+  A.run(`manualEntries.unshift(${JSON.stringify(fiches(["Neuve", "Mensuelle"])[0])}, globalThis.__ote); rebuildData(false);`);
+  assert.deepEqual(ordreAffiche(), ["d", "c", "a", "b", "neuve"]);
+});
+
+test("ordre : une mémoire abîmée ne bloque jamais l'annuaire", () => {
+  poserAnnuaire(quatreCartes());
+  ["pas du json", "null", "42", '{"a":1}', '[null,3,{"ids":[1]},{"cle":"c"}]'].forEach(brut => {
+    A.run(`localStorage.setItem("kpiOrdre_" + currentUser, ${JSON.stringify(brut)}); loadOrdre(); filterData();`);
+    assert.equal(ordreAffiche().length, 4, brut);
+  });
+  assert.equal(ordreAffiche()[0], "c", "ce qui est lisible est respecté");
+});
+
+test("ordre : rien ne part dans le document partagé", () => {
+  poserAnnuaire(quatreCartes());
+  const avant = Object.keys(A.run("buildSyncPayload()")).sort();
+  A.run('deplacerCarte("d", "a", false)');
+  const envoi = A.run("buildSyncPayload()");
+  assert.deepEqual(Object.keys(envoi).sort(), avant);
+  assert.ok(!/ordre/i.test(Object.keys(envoi).join()));
+});
+
+test("ordre : se déconnecter ne transmet pas son rangement au suivant", () => {
+  poserAnnuaire(quatreCartes());
+  A.run('deplacerCarte("d", "a", false)');
+  A.run("deconnecter()");
+  assert.equal(A.run("ordrePerso.length"), 0);
+});
+
+/* ═══ Rien de ce qui vient du document partagé ne s'exécute ═══
+   Ces deux textes étaient posés tels quels dans la page : un membre pouvait
+   faire exécuter du code chez un administrateur ouvrant l'historique. */
+
+test("sécurité : une temporalité piégée reste du texte dans la corbeille", () => {
+  const piege = '<img src=x onerror=alert(1)>';
+  A.reset({ manualEntries: [], deletedIds: ["a", "b"].map(id =>
+    ({ id, title: "Double", freq: piege, by: "x", at: 5, state: "deleted" })) });
+  A.run("renderTrashList()");
+  const html = A.el("trashList").children.map(c => c.innerHTML).join("");
+  assert.ok(html.includes("2 temporalités"), "les deux temporalités sont bien regroupées");
+  assert.ok(!html.includes("<img") && html.includes("&lt;img"), html);
+});
+
+test("sécurité : une action inconnue et piégée reste du texte dans l'historique", () => {
+  A.reset({});
+  A.run(`activityLog = [{ at: 1, by: "x", title: "t", action: "<img src=x onerror=alert(1)>" }];
+         document.getElementById("historyActionFilter").value = ""; document.getElementById("historyUserFilter").value = "";
+         renderHistoryList();`);
+  const html = A.el("historyList").children.map(c => c.innerHTML).join("");
+  assert.ok(!html.includes("<img") && html.includes("&lt;img"), html);
+});
+
 __ouvrirGroupe("Flux complets : synchro, formulaire, persistance");
 /* Flux complets sur les fonctions RÉELLES d'app.js :
    synchronisation avec Firebase simulé, formulaire KPI de bout en bout,
@@ -9296,6 +9415,7 @@ test("chacun peut changer son nom : ses favoris et son espace personnel suivent"
   await A.run("demarrerSession()");
   await attendre(80);
   assert.deepStrictEqual(A.get("favorites"), ["kpi_volume_hebdo"]);
+  A.ecrireStockage("kpiOrdre_marie.d", JSON.stringify([{ cle: "volume", ids: ["kpi_volume_hebdo"] }]));
 
   A.saisir("compteNouveauNom", "M");
   assert.strictEqual(await A.run("changerNomAnnuaire()"), false, "un nom trop court est refusé");
@@ -9308,6 +9428,8 @@ test("chacun peut changer son nom : ses favoris et son espace personnel suivent"
   assert.deepStrictEqual(A.get("favorites"), ["kpi_volume_hebdo"], "les favoris ont suivi");
   assert.ok((A.get("lireMapPerso(LS_PERSO_MAP)")["Marie"] || []).some(p => p.id === "perso_marie_1"),
     "l'espace personnel a suivi");
+  assert.deepStrictEqual(A.run("ordrePerso.map(e => e.cle)"), ["volume"], "l'ordre des cartes a suivi");
+  assert.ok(!("kpiOrdre_marie.d" in A.stockage()), "rien ne reste sous l'ancien nom");
   const c = A.cloud("kpi_sync/" + CODE);
   assert.deepStrictEqual(c.favoritesByUser["Marie"], ["kpi_volume_hebdo"], "publié pour les autres appareils");
   assert.deepStrictEqual(c.favoritesByUser["benjamin"], [], "personne d'autre n'est touché");
@@ -9832,7 +9954,7 @@ const CLE = {
   PERSO:"kpiPersonal_", PERSO_TRASH:"kpiPersonalTrash_", FAVORIS:"kpiFav_",
   PERSO_SYNC:"kpiPersonalSync", PERSO_MAP:"kpiPersonalByUser", PERSO_MAP_TRASH:"kpiPersonalTrashByUser",
   PRESETS:"kpiPresets", EMPREINTES:"kpiEmpreintes",
-  COMPTE_MEMO:"kpiCompteMemo"
+  COMPTE_MEMO:"kpiCompteMemo", ORDRE:"kpiOrdre_"
 };
 const lireLocal = (cle, repli) => {
   try { const v = localStorage.getItem(cle); return v === null ? repli : JSON.parse(v); }

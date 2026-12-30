@@ -705,6 +705,7 @@ test("chacun peut changer son nom : ses favoris et son espace personnel suivent"
   await A.run("demarrerSession()");
   await attendre(80);
   assert.deepStrictEqual(A.get("favorites"), ["kpi_volume_hebdo"]);
+  A.ecrireStockage("kpiOrdre_marie.d", JSON.stringify([{ cle: "volume", ids: ["kpi_volume_hebdo"] }]));
 
   A.saisir("compteNouveauNom", "M");
   assert.strictEqual(await A.run("changerNomAnnuaire()"), false, "un nom trop court est refusé");
@@ -717,6 +718,8 @@ test("chacun peut changer son nom : ses favoris et son espace personnel suivent"
   assert.deepStrictEqual(A.get("favorites"), ["kpi_volume_hebdo"], "les favoris ont suivi");
   assert.ok((A.get("lireMapPerso(LS_PERSO_MAP)")["Marie"] || []).some(p => p.id === "perso_marie_1"),
     "l'espace personnel a suivi");
+  assert.deepStrictEqual(A.run("ordrePerso.map(e => e.cle)"), ["volume"], "l'ordre des cartes a suivi");
+  assert.ok(!("kpiOrdre_marie.d" in A.stockage()), "rien ne reste sous l'ancien nom");
   const c = A.cloud("kpi_sync/" + CODE);
   assert.deepStrictEqual(c.favoritesByUser["Marie"], ["kpi_volume_hebdo"], "publié pour les autres appareils");
   assert.deepStrictEqual(c.favoritesByUser["benjamin"], [], "personne d'autre n'est touché");

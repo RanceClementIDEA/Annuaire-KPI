@@ -315,6 +315,7 @@ function login(user) {
   }
 
   loadFavorites();
+  loadOrdre();
   loadSites();
   loadManualEntries();
   loadPersonalEntries();
@@ -357,6 +358,9 @@ function deconnecter() {
   syncDebounceHandle = null;
   pendingPush = false;
   pendingRemotePayload = null;
+  terminerGlisse(false);
+  fermerMenuOrdre();
+  ordrePerso = [];
   currentUser = null;
 
   localStorage.removeItem("kpiUser");
@@ -809,6 +813,12 @@ async function changerNomAnnuaire() {
   localStorage.removeItem("kpiFav_" + ancien);
   localStorage.removeItem("kpiPersonal_" + ancien);
   localStorage.removeItem("kpiPersonalTrash_" + ancien);
+  // L'ordre des cartes aussi — il n'existe que si la personne a rangé son annuaire
+  const ordreAncien = Store.readJSON(LS_ORDRE + ancien, null);
+  if (ordreAncien && nouveau !== ancien) {
+    localStorage.removeItem(LS_ORDRE + ancien);
+    ecrireDonnees(LS_ORDRE + nouveau, ordreAncien);
+  }
   touchMeta("favAt");
 
   compte.nom = nouveau;
@@ -1785,7 +1795,7 @@ function renderTrashList() {
   rows.forEach(g => {
     const nb = g.ids.length;
     const tempTxt = nb > 1
-      ? `${nb} temporalités (${g.freqs.join(", ")}) · `
+      ? `${nb} temporalités (${esc(g.freqs.join(", "))}) · `
       : (g.freqs[0] ? esc(g.freqs[0]) + " · " : "");
     const auteur = g.perso ? "" : (g.by ? " par " + esc(g.by) : "");
     // Un marqueur peut subsister sans ses données (fiche déjà effacée ailleurs) :
@@ -1981,7 +1991,7 @@ function renderHistoryList() {
       <span class="hist-icon">${m.icon}</span>
       <div class="hist-info">
         <b>${esc(e.title || "(sans titre)")}</b>
-        <span>${m.label}${e.detail ? " · " + esc(e.detail) : ""}${e.space === "perso" ? " · espace personnel" : ""}</span>
+        <span>${esc(m.label)}${e.detail ? " · " + esc(e.detail) : ""}${e.space === "perso" ? " · espace personnel" : ""}</span>
       </div>
       <div class="hist-meta">
         <b>${esc(e.by || "?")}</b>
@@ -2621,19 +2631,385 @@ function variantMatches(d, s, p, r, t) {
            (d.type    || "").toLowerCase().includes(s));
 }
 
+/* ============================================
+   ORDRE PERSONNEL DES CARTES
+   --------------------------------------------
+   Chacun range l'annuaire à sa façon. L'ordre reste sur l'appareil, sous le
+   nom de la personne : il ne part JAMAIS dans le document partagé.
+
+   Tant que personne n'a rien déplacé, rien n'est enregistré et l'affichage
+   est celui d'avant (favoris en tête, puis l'ordre des données).
+
+   On retient pour chaque carte son intitulé ET les identifiants de ses
+   temporalités : une carte renommée — même par un collègue — garde sa place.
+============================================ */
+const LS_ORDRE = "kpiOrdre_";   // suffixé par l'identifiant utilisateur
+let ordrePerso = [];            // [{ cle, ids }], vide = ordre habituel
+
+function loadOrdre() {
+  const brut = Store.readJSON(LS_ORDRE + currentUser, []);
+  ordrePerso = (Array.isArray(brut) ? brut : [])
+    .filter(e => e && typeof e.cle === "string")
+    .map(e => ({ cle: e.cle, ids: Array.isArray(e.ids) ? e.ids : [] }));
+}
+
+function regrouperParIntitule(fiches) {
+  const parCle = new Map();
+  fiches.forEach(k => {
+    const cle = titleKey(k.title);
+    if (!parCle.has(cle)) parCle.set(cle, []);
+    parCle.get(cle).push(k);
+  });
+  return parCle;
+}
+
+/** L'ordre d'avant : les cartes contenant un favori d'abord. */
+function favorisEnTete(groups) {
+  const favori = g => g.variants.some(v => g.matchIds.has(v.id) && isFavorite(v.id));
+  return groups.sort((a, b) => favori(b) - favori(a));
+}
+
+/**
+ * L'ordre enregistré, mis au niveau des cartes qui existent aujourd'hui :
+ * une carte renommée est reconnue à ses identifiants, une nouvelle va à la
+ * fin. Les absentes sont GARDÉES : une carte supprimée puis restaurée, ou
+ * pas encore chargée, retrouve ainsi sa place.
+ */
+function completerOrdre(entrees, groupes) {
+  const liste = entrees.map(e => ({ cle: e.cle, ids: e.ids }));
+  const parCle = new Map(liste.map(e => [e.cle, e]));
+  const reconnues = new Set(groupes.map(g => parCle.get(g.key)).filter(Boolean));
+
+  groupes.filter(g => !parCle.has(g.key)).forEach(g => {
+    const ids = g.variants.map(v => v.id);
+    const parente = liste.find(e => ids.some(id => e.ids.includes(id)));
+    if (parente && !reconnues.has(parente)) {        // renommée
+      parente.cle = g.key;
+      reconnues.add(parente);
+      return;
+    }
+    // Issue d'une carte toujours là : juste après elle. Inconnue : à la fin.
+    liste.splice(parente ? liste.indexOf(parente) + 1 : liste.length, 0, { cle: g.key, ids });
+  });
+
+  const actuels = new Map(groupes.map(g => [g.key, g.variants.map(v => v.id)]));
+  liste.forEach(e => { if (actuels.has(e.cle)) e.ids = actuels.get(e.cle); });
+  return liste;
+}
+
+/** L'ordre de TOUTES les cartes, sans tenir compte des filtres en cours. */
+function ordreComplet() {
+  const groupes = [];
+  regrouperParIntitule([...data, ...personalEntries]).forEach((variants, key) =>
+    groupes.push({ key, variants, matchIds: new Set(variants.map(v => v.id)) }));
+  return completerOrdre(ordrePerso, favorisEnTete(groupes));
+}
+
+function rangerGroupes(groups) {
+  if (!ordrePerso.length) return favorisEnTete(groups);
+  const rang = new Map(ordreComplet().map((e, i) => [e.cle, i]));
+  return groups.sort((a, b) => rang.get(a.key) - rang.get(b.key));
+}
+
+/**
+ * Pose une carte juste avant (ou juste après) une autre.
+ * Elle seule bouge : sous un filtre, les cartes masquées gardent leur place.
+ */
+function deplacerCarte(cle, repere, apres) {
+  loadOrdre();   // l'annuaire est peut-être ouvert dans un second onglet
+  const liste = ordreComplet();
+  const carte = liste.find(e => e.cle === cle);
+  if (!carte || cle === repere || !liste.some(e => e.cle === repere)) return false;
+  liste.splice(liste.indexOf(carte), 1);
+  liste.splice(liste.findIndex(e => e.cle === repere) + (apres ? 1 : 0), 0, carte);
+  ordrePerso = liste;
+  ecrireDonnees(LS_ORDRE + currentUser, ordrePerso);
+  animateNextRender = false;
+  filterData();
+  return true;
+}
+
+/** Les quatre choix du menu, calculés sur ce qui est AFFICHÉ. */
+function envoyerCarte(cle, ou) {
+  const cles = dernierRendu.map(g => g.key);
+  const i = cles.indexOf(cle);
+  if (i < 0) return false;
+  const [repere, apres] = {
+    premier: [cles[0], false],
+    avant:   [cles[i - 1], false],
+    apres:   [cles[i + 1], true],
+    dernier: [cles[cles.length - 1], true]
+  }[ou];
+  return repere !== undefined && deplacerCarte(cle, repere, apres);
+}
+
+function retablirOrdre() {
+  if (!confirm("Remettre les cartes dans l'ordre d'origine ?")) return false;
+  ordrePerso = [];
+  localStorage.removeItem(LS_ORDRE + currentUser);
+  animateNextRender = false;
+  filterData();
+  showToast("Ordre d'origine rétabli");
+  return true;
+}
+
+function carteAffichee(cle) {
+  return Array.from(container.children).find(c => c.dataset.cle === cle) || null;
+}
+
+/** Un éclat bref : l'œil retrouve la carte qui vient de bouger. */
+function signalerCarte(cle) {
+  const carte = carteAffichee(cle);
+  if (carte) carte.classList.add("carte-posee");
+  return carte;
+}
+
+/* ─── Premier moyen : glisser la poignée ⠿ ───────────────────
+   Pointer Events, donc la souris, le doigt et le stylet. La grille ne bouge
+   pas pendant le geste : une étiquette suit la main et un trait montre où la
+   carte tombera. Les cartes ayant des hauteurs différentes, les faire se
+   pousser en direct les ferait trembler sous le curseur. */
+let glisse = null;          // geste en cours
+let clicAIgnorer = false;   // le « clic » que le navigateur émet au lâcher
+
+function commencerGlisse(e) {
+  const prise = e.target.closest(".card-prise");
+  if (!prise || glisse || e.button !== 0 || !e.isPrimary) return;
+  const carte = prise.closest(".card");
+  glisse = { carte, cle: carte.dataset.cle, pointeur: e.pointerId, actif: false,
+             x0: e.clientX, y0: e.clientY, x: e.clientX, y: e.clientY };
+}
+
+function souleverCarte() {
+  if (!glisse.carte.isConnected) { glisse = null; return; }   // grille refaite entre-temps
+  fermerMenuOrdre();
+  // Une étiquette suffit : la carte entière cacherait le trait, surtout au doigt
+  const cadre = glisse.carte.getBoundingClientRect();
+  const etiquette = document.createElement("div");
+  etiquette.className = "carte-en-main";
+  etiquette.setAttribute("aria-hidden", "true");
+  etiquette.textContent = glisse.carte.querySelector(".card-title").textContent;
+  Object.assign(etiquette.style, { left: cadre.left + "px", top: glisse.y0 - 24 + "px", width: cadre.width + "px" });
+  document.body.appendChild(etiquette);
+  document.body.classList.add("glisse-en-cours");
+  glisse.carte.classList.add("carte-soulevee");
+  Object.assign(glisse, { etiquette, actif: true });
+  clicAIgnorer = true;
+  try { container.setPointerCapture(glisse.pointeur); } catch { /* pointeur déjà relâché */ }
+  window.requestAnimationFrame(defilerAuBord);
+}
+
+function suivreGlisse(e) {
+  if (!glisse || e.pointerId !== glisse.pointeur) return;
+  // Bouton relâché hors de la fenêtre : le navigateur ne l'a pas signalé
+  if (e.pointerType === "mouse" && !(e.buttons & 1)) { terminerGlisse(false); return; }
+  glisse.x = e.clientX;
+  glisse.y = e.clientY;
+  const dx = glisse.x - glisse.x0, dy = glisse.y - glisse.y0;
+  if (!glisse.actif) {
+    if (Math.hypot(dx, dy) < 6) return;   // un clic qui tremble n'est pas un geste
+    souleverCarte();
+    if (!glisse) return;
+  }
+  glisse.etiquette.style.transform = `translate(${dx}px, ${dy}px)`;
+  viserDepot();
+}
+
+/** Où la carte tomberait-elle ? Marque la carte voisine d'un trait. */
+function viserDepot() {
+  const zone = container.getBoundingClientRect();
+  const y = Math.min(Math.max(glisse.y, zone.top + 1), zone.bottom - 1);
+  const dessous = document.elementFromPoint(glisse.x, y);
+  if (!dessous || !container.contains(dessous)) { marquerDepot(null); return; }
+  const cible = dessous.closest(".card");
+  if (!cible) return;                          // entre deux cartes : le trait reste
+  if (cible === glisse.carte) { marquerDepot(null); return; }
+
+  const cadre = cible.getBoundingClientRect();
+  const uneColonne = window.getComputedStyle(container).gridTemplateColumns.trim().split(/\s+/).length < 2;
+  const apres = uneColonne ? y > cadre.top + cadre.height / 2
+                           : glisse.x > cadre.left + cadre.width / 2;
+  const dejaLa = apres ? cible.nextElementSibling === glisse.carte
+                       : cible.previousElementSibling === glisse.carte;
+  marquerDepot(dejaLa ? null : cible, apres, uneColonne);
+}
+
+function marquerDepot(cible, apres, uneColonne) {
+  if (glisse.cible) glisse.cible.classList.remove("depot-avant", "depot-apres", "depot-vertical");
+  glisse.cible = cible;
+  glisse.apres = !!apres;
+  if (!cible) return;
+  cible.classList.add(apres ? "depot-apres" : "depot-avant");
+  cible.classList.toggle("depot-vertical", !!uneColonne);
+}
+
+/** Près du haut ou du bas, la liste défile toute seule. */
+function defilerAuBord() {
+  if (!glisse || !glisse.actif) return;
+  const zone = container.getBoundingClientRect(), marge = 70;
+  const haut = zone.top + marge - glisse.y, bas = glisse.y - (zone.bottom - marge);
+  if (haut <= 0 && bas <= 0) glisse.libre = true;
+  // Carte saisie déjà au bord : on attend que la main aille VERS ce bord
+  const pas = haut > 0 && (glisse.libre || glisse.y < glisse.y0) ? -haut
+            : bas  > 0 && (glisse.libre || glisse.y > glisse.y0) ? bas : 0;
+  if (pas) {
+    container.scrollTop += Math.max(-16, Math.min(16, pas / 4));
+    viserDepot();
+  }
+  window.requestAnimationFrame(defilerAuBord);
+}
+
+function terminerGlisse(deposer) {
+  if (!glisse) return false;
+  const { actif, cle, carte, etiquette, cible, apres, renduEnAttente } = glisse;
+  if (actif) {
+    marquerDepot(null);
+    etiquette.remove();
+    carte.classList.remove("carte-soulevee");
+    document.body.classList.remove("glisse-en-cours");
+  }
+  glisse = null;   // avant tout rendu : filterData attend la fin du geste
+  const deplacee = !!(deposer && actif && cible) && deplacerCarte(cle, cible.dataset.cle, apres);
+  if (deplacee) signalerCarte(cle);
+  else if (renduEnAttente) { animateNextRender = false; filterData(); }
+  return deplacee;
+}
+
+/* ─── Second moyen : cliquer la poignée ouvre un menu ──────── */
+let menuOrdre = null;   // { cle, boite }
+
+function ouvrirMenuOrdre(cle) {
+  fermerMenuOrdre();
+  const boite = document.createElement("div");
+  boite.className = "menu-ordre";
+  boite.setAttribute("role", "menu");
+  boite.setAttribute("aria-label", "Déplacer la carte");
+  boite.innerHTML = [
+    ["premier", "Tout au début"],
+    ["avant",   "Avancer d'une place"],
+    ["apres",   "Reculer d'une place"],
+    ["dernier", "Tout à la fin"],
+    ["origine", "Ordre d'origine"]
+  ].map(([ou, libelle]) => `<button type="button" role="menuitem" data-ou="${ou}">${libelle}</button>`).join("");
+  boite.addEventListener("click", e => {
+    const choix = e.target.closest("button[data-ou]");
+    if (choix) choisirMenuOrdre(choix.dataset.ou);
+  });
+  document.body.appendChild(boite);
+  menuOrdre = { cle, boite };
+  suivreMenuOrdre();
+  focaliserMenuOrdre();
+}
+
+function choisirMenuOrdre(ou) {
+  const { cle } = menuOrdre;
+  if (ou === "origine") {
+    fermerMenuOrdre(true);
+    retablirOrdre();
+    return;
+  }
+  if (!envoyerCarte(cle, ou)) return;
+  const carte = signalerCarte(cle);
+  if (ou === "premier" || ou === "dernier") { fermerMenuOrdre(true); return; }
+  // D'une place à la fois : le menu reste ouvert et accompagne la carte
+  if (carte) carte.scrollIntoView({ block: "nearest" });
+  suivreMenuOrdre();
+  focaliserMenuOrdre(ou);
+}
+
+/** Recolle le menu à sa carte : elle a bougé, ou la grille a été refaite. */
+function suivreMenuOrdre() {
+  if (!menuOrdre) return;
+  const carte = carteAffichee(menuOrdre.cle);
+  const prise = carte && carte.querySelector(".card-prise");
+  const p = prise && prise.getBoundingClientRect();
+  const zone = container.getBoundingClientRect();
+  if (!p || p.bottom < zone.top || p.top > zone.bottom) { fermerMenuOrdre(); return; }
+
+  const cles = dernierRendu.map(g => g.key), i = cles.indexOf(menuOrdre.cle);
+  const { boite } = menuOrdre;
+  boite.querySelectorAll("button").forEach(b => {
+    const ou = b.dataset.ou;
+    b.disabled = (ou === "premier" || ou === "avant") ? i === 0
+               : (ou === "apres" || ou === "dernier") ? i === cles.length - 1 : false;
+    if (ou === "origine") b.hidden = !ordrePerso.length;
+  });
+  const h = boite.offsetHeight, l = boite.offsetWidth;
+  const dessous = p.bottom + 6 + h <= window.innerHeight - 8;
+  boite.style.top = Math.max(8, dessous ? p.bottom + 6 : p.top - 6 - h) + "px";
+  boite.style.left = Math.max(8, Math.min(p.right - l, window.innerWidth - l - 8)) + "px";
+}
+
+function focaliserMenuOrdre(ou) {
+  if (!menuOrdre) return;
+  const actifs = Array.from(menuOrdre.boite.querySelectorAll("button")).filter(b => !b.disabled && !b.hidden);
+  const b = actifs.find(x => x.dataset.ou === ou) || actifs[0];
+  if (b) b.focus({ preventScroll: true });
+}
+
+function fermerMenuOrdre(rendreFocus) {
+  if (!menuOrdre) return;
+  const { cle, boite } = menuOrdre;
+  menuOrdre = null;
+  boite.remove();
+  const carte = rendreFocus && carteAffichee(cle);
+  const prise = carte && carte.querySelector(".card-prise");
+  if (prise) prise.focus({ preventScroll: true });
+}
+
+function clavierOrdre(e) {
+  if (glisse && glisse.actif && e.key === "Escape") { terminerGlisse(false); return; }
+  if (!menuOrdre) return;
+  if (e.key === "Escape") { e.preventDefault(); fermerMenuOrdre(true); return; }
+  if (e.key === "Tab") { fermerMenuOrdre(true); return; }
+  if (e.key !== "ArrowDown" && e.key !== "ArrowUp") return;
+  e.preventDefault();
+  const actifs = Array.from(menuOrdre.boite.querySelectorAll("button")).filter(b => !b.disabled && !b.hidden);
+  const pas = e.key === "ArrowDown" ? 1 : -1;
+  actifs[(actifs.indexOf(document.activeElement) + pas + actifs.length) % actifs.length].focus();
+}
+
+container.addEventListener("pointerdown", commencerGlisse);
+container.addEventListener("click", e => {
+  const prise = e.target.closest(".card-prise");
+  if (!prise || clicAIgnorer) return;
+  const cle = prise.closest(".card").dataset.cle;
+  if (menuOrdre && menuOrdre.cle === cle) fermerMenuOrdre(true); else ouvrirMenuOrdre(cle);
+});
+container.addEventListener("scroll", () => {
+  if (glisse && glisse.actif) viserDepot();
+  suivreMenuOrdre();
+});
+window.addEventListener("pointermove", suivreGlisse);
+window.addEventListener("pointerup", e => {
+  if (glisse && e.pointerId === glisse.pointeur) terminerGlisse(true);
+  // Le clic qui suit un glisser arrive juste après : on l'ignore, lui seul
+  if (clicAIgnorer) setTimeout(() => { clicAIgnorer = false; }, 0);
+});
+window.addEventListener("pointercancel", e => {
+  if (glisse && e.pointerId === glisse.pointeur) terminerGlisse(false);
+  clicAIgnorer = false;
+});
+window.addEventListener("pointerdown", e => {
+  if (menuOrdre && !e.target.closest(".menu-ordre, .card-prise")) fermerMenuOrdre();
+});
+window.addEventListener("blur", () => terminerGlisse(false));
+window.addEventListener("resize", suivreMenuOrdre);
+window.addEventListener("keydown", clavierOrdre);
+
 function filterData() {
+  /* Une carte est en l'air : reconstruire la grille maintenant (synchronisation
+     reçue pendant le geste) la ferait disparaître sous la main. On le fera au
+     lâcher. */
+  if (glisse && glisse.actif) { glisse.renduEnAttente = true; return; }
+
   const s = searchInput.value.toLowerCase().trim();
   const p = processFilter.value;
   const r = ritualFilter.value;
   const t = typeFilter.value;
 
   // Regroupe TOUTES les temporalités par intitulé : le KPI reste entier
-  const groupsMap = new Map();
-  getViewSource().forEach(k => {
-    const key = titleKey(k.title);
-    if (!groupsMap.has(key)) groupsMap.set(key, []);
-    groupsMap.get(key).push(k);
-  });
+  const groupsMap = regrouperParIntitule(getViewSource());
 
   // Conserve les groupes dont au moins une temporalité correspond
   const groups = [];
@@ -2646,14 +3022,8 @@ function filterData() {
     groups.push({ key, variants, matchIds: new Set(matching.map(m => m.id)) });
   });
 
-  // Groupes contenant un favori (sur une variante correspondante) en premier
-  groups.sort((a, b) => {
-    const favA = a.variants.some(v => a.matchIds.has(v.id) && isFavorite(v.id));
-    const favB = b.variants.some(v => b.matchIds.has(v.id) && isFavorite(v.id));
-    return favB - favA;
-  });
-
-  render(groups, matchCount);
+  render(rangerGroupes(groups), matchCount);
+  suivreMenuOrdre();
 }
 
 /* ============================================
@@ -2808,6 +3178,10 @@ function cardBody(kpi, grouped, freqSelectorHtml = "", key = "") {
       <div class="card-header">
         <div class="card-title">${esc(kpi.title)}</div>
         <div class="card-tools">
+          <button type="button" class="btn-tool card-prise" aria-haspopup="menu"
+                  title="Glisser pour déplacer, ou cliquer" aria-label="Déplacer la carte ${esc(kpi.title)}">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor"><circle cx="8" cy="5" r="2.1"/><circle cx="16" cy="5" r="2.1"/><circle cx="8" cy="12" r="2.1"/><circle cx="16" cy="12" r="2.1"/><circle cx="8" cy="19" r="2.1"/><circle cx="16" cy="19" r="2.1"/></svg>
+          </button>
           <button type="button" class="btn-tool" onclick="editKPI(${safeId})" title="Modifier">
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"/><path d="M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z"/></svg>
           </button>
@@ -2925,6 +3299,7 @@ function render(groups, matchCount) {
 
     const card = document.createElement("div");
     card.className = "card" + (isFavorite(selected.id) ? " favorite" : "") + (animate ? "" : " no-anim");
+    card.dataset.cle = key;   // identifie la carte quand on la déplace
     if (animate) card.style.animationDelay = `${Math.min(i * 30, 180)}ms`;
 
     if (variants.length > 1) {
@@ -5995,7 +6370,7 @@ document.getElementById("deckHelpBtn")?.addEventListener("click", () => deckHelp
 /* La version du code, affichée sous le nom d'utilisateur. Elle suit celle du
    cache : c'est ce qui distingue « l'annuaire a un défaut » de « ce poste
    n'a pas encore la correction ». La question a coûté un aller-retour. */
-const VERSION_ANNUAIRE = "v23";
+const VERSION_ANNUAIRE = "v24";
 
 function afficherVersionAnnuaire() {
   const el = document.getElementById("appVersion");
